@@ -1,0 +1,12 @@
+{
+  "name": "gfg-lecture-portal-backend",
+  "version": "1.0.0",
+  "description": "Backend API for uploading and serving Data Science lecture PDFs",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@vercel/blob": "^2.9.0"
+  }
+}

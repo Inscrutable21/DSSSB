@@ -1,0 +1,8 @@
+node_modules/
+backend/node_modules/
+backend/.env
+backend/data/admin.json
+backend/data/.session_secret
+backend/data/security.log
+backend/uploads/*.pdf
+.DS_Store

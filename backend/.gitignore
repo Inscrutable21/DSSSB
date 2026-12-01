@@ -1,0 +1,6 @@
+.env
+data/admin.json
+data/.session_secret
+data/security.log
+uploads/*.pdf
+node_modules/
