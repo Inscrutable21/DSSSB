@@ -99,7 +99,12 @@
     const fullPdfUrl = lec.pdfUrl.startsWith("http")
       ? lec.pdfUrl
       : `${API_BASE}${lec.pdfUrl}`;
-    downloadPdfBtn.href = fullPdfUrl;
+    const downloadSep = fullPdfUrl.includes("?") ? "&" : "?";
+    downloadPdfBtn.href = `${fullPdfUrl}${downloadSep}download=1`;
+    downloadPdfBtn.setAttribute(
+      "download",
+      lec.filename || `lecture-${lec.lectureNumber}.pdf`
+    );
 
     if (lec.fileExists) {
       pdfFrame.hidden = false;

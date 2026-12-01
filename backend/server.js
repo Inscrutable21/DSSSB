@@ -868,6 +868,11 @@ async function handler(req, res) {
       return;
     }
 
+    const isDownload = urlObj.searchParams.get("download") === "1";
+    const disposition = isDownload
+      ? `attachment; filename="${rel}"`
+      : `inline; filename="${rel}"`;
+
     if (USE_BLOB) {
       try {
         const result = await get(`uploads/${rel}`, {
@@ -885,7 +890,7 @@ async function handler(req, res) {
           securityHeaders(req, {
             "Content-Type": "application/pdf",
             "Content-Length": buf.length,
-            "Content-Disposition": `inline; filename="${rel}"`,
+            "Content-Disposition": disposition,
             "Cache-Control": "private, max-age=300",
           })
         );
@@ -898,7 +903,7 @@ async function handler(req, res) {
     }
 
     serveStaticFile(req, res, path.join(UPLOADS_DIR, rel), {
-      "Content-Disposition": `inline; filename="${rel}"`,
+      "Content-Disposition": disposition,
     });
     return;
   }
