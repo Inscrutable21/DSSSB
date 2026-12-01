@@ -2,7 +2,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { put, del, list } = require("@vercel/blob");
+const { put, del, get } = require("@vercel/blob");
 
 // Load backend/.env without external dependencies
 const ENV_FILE = path.join(__dirname, ".env");
@@ -23,7 +23,10 @@ if (fs.existsSync(ENV_FILE)) {
 const PORT = Number(process.env.PORT) || 5000;
 const IS_PROD = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
 const BLOB_TOKEN = process.env.BLOB_READ_WRITE_TOKEN || "";
-const USE_BLOB = Boolean(BLOB_TOKEN);
+const USE_BLOB = Boolean(
+  BLOB_TOKEN || process.env.BLOB_STORE_ID || process.env.VERCEL_OIDC_TOKEN
+);
+const BLOB_OPTS = BLOB_TOKEN ? { token: BLOB_TOKEN } : {};
 
 const ROOT_DIR = __dirname;
 const DATA_DIR = path.join(ROOT_DIR, "data");
@@ -309,14 +312,13 @@ const MIME_TYPES = {
 async function readLectures() {
   if (USE_BLOB) {
     try {
-      const { blobs } = await list({ prefix: BLOB_META_KEY, token: BLOB_TOKEN });
-      const metaBlob = blobs.find((b) => b.pathname === BLOB_META_KEY);
-      if (!metaBlob) return [];
-      const res = await fetch(`${metaBlob.url}?t=${Date.now()}`, {
-        cache: "no-store",
+      const result = await get(BLOB_META_KEY, {
+        access: "private",
+        ...BLOB_OPTS,
       });
-      if (!res.ok) return [];
-      const listData = await res.json();
+      if (!result || result.statusCode !== 200 || !result.stream) return [];
+      const raw = await new Response(result.stream).text();
+      const listData = JSON.parse(raw);
       return Array.isArray(listData)
         ? listData.sort((a, b) => Number(a.lectureNumber) - Number(b.lectureNumber))
         : [];
@@ -342,11 +344,11 @@ async function writeLectures(lectures) {
   );
   if (USE_BLOB) {
     await put(BLOB_META_KEY, JSON.stringify(sorted, null, 2), {
-      access: "public",
+      access: "private",
       addRandomSuffix: false,
       allowOverwrite: true,
       contentType: "application/json",
-      token: BLOB_TOKEN,
+      ...BLOB_OPTS,
     });
     return sorted;
   }
@@ -575,9 +577,16 @@ async function handler(req, res) {
   if (req.method === "GET" && pathname === "/api/lectures") {
     const lectures = (await readLectures()).map((item) => {
       if (USE_BLOB) {
+        const hasBlob = Boolean(
+          item.blobUrl ||
+            item.blobPathname ||
+            (item.pdfUrl && item.pdfUrl.startsWith("https://"))
+        );
+        const safeName = path.basename(item.blobPathname || item.filename || "");
         return {
           ...item,
-          fileExists: Boolean(item.pdfUrl && item.pdfUrl.startsWith("https://")),
+          pdfUrl: safeName ? `/api/uploads/${safeName}` : item.pdfUrl,
+          fileExists: hasBlob,
         };
       }
       const diskPath = path.join(UPLOADS_DIR, path.basename(item.filename || ""));
@@ -644,7 +653,11 @@ async function handler(req, res) {
       if (existingIdx !== -1 && !allowReplace) {
         const existingItem = lectures[existingIdx];
         const hasExistingFile = USE_BLOB
-          ? Boolean(existingItem.pdfUrl && existingItem.pdfUrl.startsWith("https://"))
+          ? Boolean(
+              existingItem.blobUrl ||
+                existingItem.blobPathname ||
+                (existingItem.pdfUrl && existingItem.pdfUrl.startsWith("https://"))
+            )
           : fs.existsSync(path.join(UPLOADS_DIR, path.basename(existingItem.filename || "")));
         if (hasExistingFile) {
           sendJson(req, res, 409, {
@@ -656,16 +669,20 @@ async function handler(req, res) {
 
       const safeFilename = `lecture-${lectureNumber}-${slugify(title)}.pdf`;
       let pdfUrl = `/uploads/${safeFilename}`;
+      let blobUrl = undefined;
+      let blobPathname = undefined;
 
       if (USE_BLOB) {
         const blob = await put(`uploads/${safeFilename}`, pdfFile.data, {
-          access: "public",
+          access: "private",
           addRandomSuffix: false,
           allowOverwrite: true,
           contentType: "application/pdf",
-          token: BLOB_TOKEN,
+          ...BLOB_OPTS,
         });
-        pdfUrl = blob.url;
+        blobUrl = blob.url;
+        blobPathname = blob.pathname || `uploads/${safeFilename}`;
+        pdfUrl = `/api/uploads/${safeFilename}`;
       } else {
         fs.writeFileSync(path.join(UPLOADS_DIR, safeFilename), pdfFile.data);
       }
@@ -675,6 +692,7 @@ async function handler(req, res) {
         title,
         filename: safeFilename,
         pdfUrl,
+        ...(blobUrl ? { blobUrl, blobPathname } : {}),
         uploadedAt: new Date().toISOString(),
       };
 
@@ -817,9 +835,14 @@ async function handler(req, res) {
     const remaining = lectures.filter((l) => Number(l.lectureNumber) !== num);
     await writeLectures(remaining);
 
-    if (USE_BLOB && target.pdfUrl && target.pdfUrl.startsWith("https://")) {
+    const deleteTarget =
+      target.blobUrl ||
+      target.blobPathname ||
+      (target.pdfUrl && target.pdfUrl.startsWith("https://") ? target.pdfUrl : null);
+
+    if (USE_BLOB && deleteTarget) {
       try {
-        await del(target.pdfUrl, { token: BLOB_TOKEN });
+        await del(deleteTarget, { ...BLOB_OPTS });
       } catch {
         // Ignore if blob was already removed
       }
@@ -833,9 +856,47 @@ async function handler(req, res) {
     return;
   }
 
-  // Serve local uploaded PDFs from /uploads/<filename>
-  if (!USE_BLOB && req.method === "GET" && pathname.startsWith("/uploads/")) {
+  // Serve uploaded PDFs from /api/uploads/<filename> (Private Vercel Blob) or /uploads/<filename> (local)
+  if (
+    req.method === "GET" &&
+    (pathname.startsWith("/api/uploads/") || pathname.startsWith("/uploads/"))
+  ) {
     const rel = path.basename(pathname);
+    if (!rel.toLowerCase().endsWith(".pdf")) {
+      res.writeHead(400, securityHeaders(req));
+      res.end("Invalid file");
+      return;
+    }
+
+    if (USE_BLOB) {
+      try {
+        const result = await get(`uploads/${rel}`, {
+          access: "private",
+          ...BLOB_OPTS,
+        });
+        if (!result || result.statusCode !== 200 || !result.stream) {
+          res.writeHead(404, securityHeaders(req));
+          res.end("PDF Not Found");
+          return;
+        }
+        const buf = Buffer.from(await new Response(result.stream).arrayBuffer());
+        res.writeHead(
+          200,
+          securityHeaders(req, {
+            "Content-Type": "application/pdf",
+            "Content-Length": buf.length,
+            "Content-Disposition": `inline; filename="${rel}"`,
+            "Cache-Control": "private, max-age=300",
+          })
+        );
+        res.end(buf);
+      } catch {
+        res.writeHead(500, securityHeaders(req));
+        res.end("Failed to load PDF");
+      }
+      return;
+    }
+
     serveStaticFile(req, res, path.join(UPLOADS_DIR, rel), {
       "Content-Disposition": `inline; filename="${rel}"`,
     });
